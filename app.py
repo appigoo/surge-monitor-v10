@@ -161,7 +161,7 @@ except Exception:
 SELL_SIGNALS = {
     "📉 High<Low","📉 MACD賣出","📉 EMA賣出","📉 價格趨勢賣出","📉 價格趨勢賣出(量)",
     "📉 價格趨勢賣出(量%)","📉 普通跳空(下)","📉 突破跳空(下)","📉 持續跳空(下)",
-    "📉 衰竭跳空(下)","📉 連續向下賣出","📉 SMA50下降趨勢","📉 SMA50_200下降趨勢",
+    "📉 連續向下賣出","📉 SMA50下降趨勢","📉 SMA50_200下降趨勢",
     "📉 新卖出信号","📉 RSI-MACD Overbought Crossover","📉 EMA-SMA Downtrend Sell",
     "📉 Volume-MACD Sell","📉 EMA10_30賣出","📉 EMA10_30_40強烈賣出","📉 看跌吞沒",
     "📉 烏雲蓋頂","📉 上吊線","📉 黃昏之星","📉 VWAP賣出","📉 MFI熊背離賣出",
@@ -271,6 +271,12 @@ def calculate_vwap(df: pd.DataFrame) -> pd.Series:
     df2["_dt"] = pd.to_datetime(df2["Datetime"]).dt.date
     typical = (df2["High"] + df2["Low"] + df2["Close"]) / 3
     tp_vol  = typical * df2["Volume"]
+
+    # 日線及以上（每個日期只有一根K線）：按日重置會令 VWAP 等於當根典型價
+    # → 改用 20 根滾動 VWAP；短週期仍按日重置
+    if df2.groupby("_dt").size().median() <= 1:
+        roll_v = df2["Volume"].rolling(20).sum().replace(0, np.nan)
+        return tp_vol.rolling(20).sum() / roll_v
 
     vwap_vals = []
     for date, grp in df2.groupby("_dt", sort=False):
@@ -648,7 +654,7 @@ def _enrich_data(df: pd.DataFrame, params: dict, mfi_win: int,
     df = df.copy()
     df["Price Change %"]  = df["Close"].pct_change().round(4) * 100
     df["Volume Change %"] = df["Volume"].pct_change().round(4) * 100
-    df["前5均量"]          = df["Volume"].rolling(5).mean()
+    df["前5均量"]          = df["Volume"].rolling(5).mean().shift(1)
 
     df["MACD"], df["Signal_Line"], df["Histogram"] = calculate_macd(df)
     df["RSI"] = calculate_rsi(df)
@@ -662,8 +668,8 @@ def _enrich_data(df: pd.DataFrame, params: dict, mfi_win: int,
 
     df["Up"]   = (df["Close"] > df["Close"].shift(1)).astype(int)
     df["Down"] = (df["Close"] < df["Close"].shift(1)).astype(int)
-    df["Continuous_Up"]   = df["Up"]   * (df["Up"].groupby(  (df["Up"]   == 0).cumsum()).cumcount() + 1)
-    df["Continuous_Down"] = df["Down"] * (df["Down"].groupby((df["Down"] == 0).cumsum()).cumcount() + 1)
+    df["Continuous_Up"]   = df["Up"].groupby((df["Up"] == 0).cumsum()).cumsum()
+    df["Continuous_Down"] = df["Down"].groupby((df["Down"] == 0).cumsum()).cumsum()
 
     W = int(mfi_win)
     # FIX v3.6: High_Max/Low_Min（BreakOut_5K 用）與 MFI 窗口解耦
@@ -750,7 +756,7 @@ def get_kline_patterns(ticker: str, period: str, interval: str,
     if "Date" in df.columns:
         df = df.rename(columns={"Date": "Datetime"})
     df["Datetime"]  = pd.to_datetime(df["Datetime"]).dt.tz_localize(None)
-    df["前5均量"]   = df["Volume"].rolling(window=5).mean()
+    df["前5均量"]   = df["Volume"].rolling(window=5).mean().shift(1)
 
     patterns, interps = [], []
     for idx, row in df.iterrows():
@@ -1196,8 +1202,8 @@ def _detailed_backtest(df: "pd.DataFrame",
 
     wins = (detail_df["勝負"] == "✅ 勝").astype(int)
     loss = (1 - wins)
-    streak_win = wins  * (wins .groupby((wins  == 0).cumsum()).cumcount() + 1)
-    streak_loss= loss  * (loss.groupby((loss == 0).cumsum()).cumcount() + 1)
+    streak_win = wins.groupby((wins == 0).cumsum()).cumsum()
+    streak_loss= loss.groupby((loss == 0).cumsum()).cumsum()
     detail_df["連勝數"] = streak_win
     detail_df["連敗數"] = streak_loss
 
@@ -1346,11 +1352,11 @@ def _mark_one(row, idx, data, p):
         ph, pl, pc = pv("High"), pv("Low"), pv("Close")
         vc = row.get("Volume Change %", 0) or 0
         if row["High"] > ph and row["Low"] > pl and row["Close"] > pc:
-            if macd > 0:                              sigs.append("📈 價格趨勢買入")
+            sigs.append("📈 價格趨勢買入")
             if row["Volume"] > fma and rsi_val < 70:  sigs.append("📈 價格趨勢買入(量)")
             if vc > 15 and rsi_val < 70:              sigs.append("📈 價格趨勢買入(量%)")
         if row["High"] < ph and row["Low"] < pl and row["Close"] < pc:
-            if macd < 0:                              sigs.append("📉 價格趨勢賣出")
+            sigs.append("📉 價格趨勢賣出")
             if row["Volume"] > fma and rsi_val > 30:  sigs.append("📉 價格趨勢賣出(量)")
             if vc > 15 and rsi_val > 30:              sigs.append("📉 價格趨勢賣出(量%)")
 
@@ -1377,8 +1383,14 @@ def _mark_one(row, idx, data, p):
                 (is_up and row["Close"] < row["Open"] and _close_pos < 0.5) or
                 (is_dn and row["Close"] > row["Open"] and _close_pos > 0.5)
             )
+            # 衰竭跳空必須出現在趨勢末端：前一根收盤相對更早約10根均值判斷趨勢
+            #   衰竭跳空(上)：上升趨勢末端最後衝刺，追高者套牢 → 預期向下反轉（看跌）
+            #   衰竭跳空(下)：下跌趨勢末端最後急跌，恐慌者割肉 → 預期向上反轉（看漲）
+            _prior_mean = data["Close"].iloc[max(0, idx-11):idx-1].mean()
+            up_trend    = pv("Close") > _prior_mean
+            down_trend  = pv("Close") < _prior_mean
             if is_up:
-                if reversal and hi_vol:
+                if reversal and hi_vol and up_trend:
                     # FIX v3.6: 衰竭跳空(上)本質是看空信號（跳空高開後收陰回吐）
                     # 改用 📉 標記，與 SELL_SIGNALS 對齊
                     sigs.append("📉 衰竭跳空(上)")
@@ -1389,8 +1401,8 @@ def _mark_one(row, idx, data, p):
                 else:
                     sigs.append("📈 普通跳空(上)")
             else:
-                if reversal and hi_vol:
-                    sigs.append("📉 衰竭跳空(下)")
+                if reversal and hi_vol and down_trend:
+                    sigs.append("📈 衰竭跳空(下)")
                 elif row["Close"] < trend < prev5 and hi_vol:
                     sigs.append("📉 持續跳空(下)")
                 elif row["Low"] < data["Low"].iloc[max(0,idx-5):idx].min() and hi_vol:
@@ -1686,7 +1698,7 @@ selected_tickers = [t.strip().upper() for t in (input_tickers or "").split(",") 
 ALL_SIGNAL_TYPES = sorted([
     "📈 Low>High","📈 HIGH_N_HIGH","📈 BreakOut_5K","📈 MACD買入","📈 EMA買入",
     "📈 價格趨勢買入","📈 價格趨勢買入(量)","📈 價格趨勢買入(量%)",
-    "📈 普通跳空(上)","📈 突破跳空(上)","📈 持續跳空(上)",
+    "📈 普通跳空(上)","📈 突破跳空(上)","📈 持續跳空(上)","📈 衰竭跳空(下)",
     # FIX v3.6: 衰竭跳空(上)已改為 📉 並移入 SELL_SIGNALS，此處刪除舊 📈 版本
     "📈 連續向上買入","📈 SMA50上升趨勢","📈 SMA50_200上升趨勢",
     "📈 新买入信号","📈 RSI-MACD Oversold Crossover","📈 EMA-SMA Uptrend Buy",
@@ -1889,7 +1901,7 @@ def _run_backtest_for_ticker(
         # pa = (|今日漲跌幅| - 5日均漲跌幅) / 5日均漲跌幅 × 100  （比5日均大多少%）
         # va = (今日成交量 - 5日均量) / 5日均量 × 100              （比5日均量多多少%）
         _bt_price_abs = bt_data["Price Change %"].abs()
-        bt_data["前5均價ABS"]         = _bt_price_abs.rolling(5).mean()
+        bt_data["前5均價ABS"]         = _bt_price_abs.rolling(5).mean().shift(1)
         bt_data["📈 股價漲跌幅(%)"]   = (
             (_bt_price_abs - bt_data["前5均價ABS"]) /
             bt_data["前5均價ABS"].replace(0, np.nan)
@@ -2498,7 +2510,7 @@ for tab_idx, ticker in enumerate(selected_tickers):
             )
 
             # ── 額外的異動幅度欄位（主監控專用）──
-            data["前5均價ABS"]         = data["Price Change %"].abs().rolling(5).mean()
+            data["前5均價ABS"]         = data["Price Change %"].abs().rolling(5).mean().shift(1)
             data["📈 股價漲跌幅(%)"]   = ((data["Price Change %"].abs() - data["前5均價ABS"]) /
                                            data["前5均價ABS"].replace(0, np.nan)).round(4) * 100
             data["📊 成交量變動幅(%)"] = ((data["Volume"] - data["前5均量"]) /
@@ -2651,7 +2663,7 @@ for tab_idx, ticker in enumerate(selected_tickers):
                     if s.strip():
                         all_sigs_found.add(s.strip())
             for sig in sorted(all_sigs_found):
-                sub = data[data["異動標記"].str.contains(sig, na=False, regex=False)]
+                sub = data[data["異動標記"].fillna("").apply(lambda m: sig in str(m).split(", "))]
                 # FIX BUG-02: 排除最後一根（shift(-1) NaN）
                 sub = sub[sub["Close"].shift(-1).notna()] if len(sub) > 0 else sub
                 n   = len(sub)
@@ -3083,7 +3095,7 @@ for tab_idx, ticker in enumerate(selected_tickers):
                             _bt_raw = _enrich_data(_bt_raw, PARAMS, int(MFI_WIN))
                             # FIX: 量價欄位與主監控相同公式，讓「✅ 量價」逐筆驗證一致
                             _bt_raw_price_abs = _bt_raw["Price Change %"].abs()
-                            _bt_raw["前5均價ABS"]         = _bt_raw_price_abs.rolling(5).mean()
+                            _bt_raw["前5均價ABS"]         = _bt_raw_price_abs.rolling(5).mean().shift(1)
                             _bt_raw["📈 股價漲跌幅(%)"]   = (
                                 (_bt_raw_price_abs - _bt_raw["前5均價ABS"]) /
                                 _bt_raw["前5均價ABS"].replace(0, np.nan)
