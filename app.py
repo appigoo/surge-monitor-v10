@@ -2034,6 +2034,42 @@ if "app_running" not in st.session_state:
 if "last_refresh" not in st.session_state:
     st.session_state["last_refresh"] = 0.0
 
+@st.cache_resource
+def _keep_system_awake() -> bool:
+    """
+    監控啟動後阻止電腦「閒置休眠」，直到 Streamlit 程式關閉為止。
+    整個程式只執行一次。只對執行本程式的電腦有效；
+    合上筆電蓋、手動休眠、電量耗盡仍會停止。
+    """
+    import sys, subprocess, threading
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            ok, ready = [], threading.Event()
+
+            def _hold():
+                # ES_CONTINUOUS | ES_SYSTEM_REQUIRED；狀態隨執行緒存在，故執行緒不可結束
+                ok.append(ctypes.windll.kernel32.SetThreadExecutionState(0x80000001) != 0)
+                ready.set()
+                threading.Event().wait()
+
+            threading.Thread(target=_hold, daemon=True).start()
+            ready.wait(5)
+            return bool(ok and ok[0])
+
+        pid = str(os.getpid())
+        if sys.platform == "darwin":
+            cmd = ["caffeinate", "-i", "-s", "-w", pid]
+        else:
+            cmd = ["systemd-inhibit", "--what=sleep:idle", "--why=stock monitor",
+                   "tail", f"--pid={pid}", "-f", "/dev/null"]
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.5)
+        return proc.poll() is None   # 指令立即退出 = 沒有成功
+    except Exception:
+        return False
+
+
 col_btn1, col_btn2, col_status = st.columns([1, 1, 4])
 
 with col_btn1:
@@ -2056,6 +2092,10 @@ with col_btn2:
 with col_status:
     if st.session_state["app_running"]:
         st.success(f"🟢 監控運行中　｜　每 **{REFRESH_INTERVAL}** 秒自動刷新", icon="📡")
+        if _keep_system_awake():
+            st.caption("☕ 已阻止執行本程式的電腦閒置休眠（請勿合上筆電蓋或關閉此分頁）")
+        else:
+            st.warning("未能阻止電腦休眠，請在系統電源設定中關閉自動休眠", icon="⚠️")
     else:
         st.warning("⏸️ 已停止，調好參數後按啟動", icon="⚙️")
 
