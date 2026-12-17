@@ -423,15 +423,24 @@ def _save_ticker_snapshot(ticker: str, data: "pd.DataFrame",
         except Exception:
             return "N/A"
 
-    k5 = data[["Datetime","Close","Volume","異動標記","K線形態","成交量標記"]].tail(5).copy()
-    k5["Datetime"] = k5["Datetime"].dt.strftime("%m-%d")
+    k5 = data.tail(5)
+    time_fmt = "%m-%d %H:%M" if interval.endswith(("m", "h")) else "%m-%d"
     k5_rows = []
     for _, r in k5.iterrows():
-        sigs_short = str(r["異動標記"])[:60] + "…" if len(str(r["異動標記"])) > 60 else str(r["異動標記"])
         k5_rows.append(
-            f"  {r['Datetime']} 收${r['Close']:.2f} {r['成交量標記']} "
-            f"{r['K線形態']}｜{sigs_short}"
+            f"  {r['Datetime'].strftime(time_fmt)} "
+            f"開{r['Open']:.2f} 高{r['High']:.2f} 低{r['Low']:.2f} 收{r['Close']:.2f} "
+            f"量{_fmt_vol(r['Volume'])}（{r['成交量標記']}） "
+            f"{r['K線形態']}｜{r['異動標記'] or '無'}"
         )
+
+    # ATR(14)：真實波幅的 Wilder 平均
+    prev_c = data["Close"].shift(1)
+    tr = pd.concat([data["High"] - data["Low"],
+                    (data["High"] - prev_c).abs(),
+                    (data["Low"]  - prev_c).abs()], axis=1).max(axis=1)
+    atr = tr.ewm(alpha=1/14, min_periods=14, adjust=False).mean().iloc[-1]
+    recent = data.tail(20)
 
     st.session_state[f"ai_snap_{ticker}"] = {
         "ticker":      ticker,
@@ -466,6 +475,10 @@ def _save_ticker_snapshot(ticker: str, data: "pd.DataFrame",
                          "center": f"{a['price_center']:.2f}"}
                         for a in dense_areas],
         "k5_lines":    k5_rows,
+        "atr":         _safe(atr),
+        "atr_pct":     _safe(atr / last["Close"] * 100),
+        "high20":      _safe(recent["High"].max()),
+        "low20":       _safe(recent["Low"].min()),
     }
 
 
@@ -516,17 +529,31 @@ def _build_signal_prompt(ticker: str) -> str:
                 pass
     surge_summary = "\n".join(surge_lines) if surge_lines else "  尚未執行爆升回測"
 
-    # ── 密集區分支撐/壓力 ──
-    dense = snap["dense"]
+    # ── 支撐/壓力：相鄰價格箱合併成區間，均線按現價分上下 ──
+    zones = []
+    for lo, hi in sorted((float(a["low"]), float(a["high"])) for a in snap["dense"]):
+        if zones and lo <= zones[-1][1] + 0.01:
+            zones[-1][1] = max(zones[-1][1], hi)
+        else:
+            zones.append([lo, hi])
+    supports, resistances, inside = [], [], []
     try:
         cur = float(snap["close"])
-        supports    = ["$" + a["center"] for a in dense if float(a["center"]) < cur]
-        resistances = ["$" + a["center"] for a in dense if float(a["center"]) > cur]
+        for lo, hi in zones:
+            item = (lo, f"密集區 ${lo:.2f}–${hi:.2f}")
+            (supports if hi < cur else resistances if lo > cur else inside).append(item)
+        for name, key in [("EMA5","ema5"), ("EMA10","ema10"), ("EMA30","ema30"),
+                          ("EMA40","ema40"), ("SMA50","sma50"), ("SMA200","sma200"),
+                          ("VWAP","vwap")]:
+            if snap[key] != "N/A":
+                v = float(snap[key])
+                (supports if v < cur else resistances).append((v, f"{name} ${v:.2f}"))
     except Exception:
-        supports = resistances = []
+        pass
     dense_str = (
-        f"  支撐：{' / '.join(supports[-2:]) or '無'}\n"
-        f"  壓力：{' / '.join(resistances[:2]) or '無'}"
+        f"  支撐（由近至遠）：{' / '.join(t for _, t in sorted(supports, reverse=True)) or '無'}\n"
+        f"  壓力（由近至遠）：{' / '.join(t for _, t in sorted(resistances)) or '無'}\n"
+        f"  現價位於：{' / '.join(t for _, t in inside) or '不在任何密集區內'}"
     )
 
     prompt = f"""你是一位專業股票交易分析師，擅長量價技術分析。
@@ -544,7 +571,7 @@ def _build_signal_prompt(ticker: str) -> str:
   VWAP：{snap['vwap']}　MFI：{snap['mfi']}　{snap['obv_trend']}　VIX：{snap['vix']}
 
 【成交量】
-  今日：{snap['volume']}　5日均量：{snap['vol_ma5']}　標記：{snap['vol_tag']}
+  今日：{snap['volume']}　之前5根均量：{snap['vol_ma5']}　標記：{snap['vol_tag']}
 
 【今日K線形態】
   {snap['kline_pat']}
@@ -552,17 +579,34 @@ def _build_signal_prompt(ticker: str) -> str:
 【今日觸發信號】
   {snap['signals']}
 
-【近5根K線走勢】
+【近5根K線（開高低收）】
 {chr(10).join(snap['k5_lines'])}
 
-【成交密集區】
+【波動】
+  ATR(14)：{snap['atr']}（現價的 {snap['atr_pct']}%）　近20根最高：{snap['high20']}　最低：{snap['low20']}
+
+【支撐與壓力】
 {dense_str}
+
+【指標定義】
+  VWAP：日線及以上為20根滾動值，短週期按日重置
+  之前5根均量：不含當根　OBV↑/↓：與4根前比較
+  信號的 📈/📉 只代表單一條件，整體走勢請以開高低收為準
+
+【事件】
+  下次財報日期：本數據未提供
 
 【三維回測最佳組合（歷史統計）】
 {bt_top3}
 
 【爆升前特徵（歷史統計）】
 {surge_summary}
+
+━━━ 回答規則 ━━━
+- 只根據上述數據回答，缺少的資料請直接說明，不要推測。
+- 如沒有明確優勢，請回答「觀望」，並列出轉多和轉空的觸發價位。
+- 如建議進場，止損距離須參考 ATR，並計算風險回報比。
+- 如回測顯示「尚未執行」，信心度最高為 3。
 
 ━━━ 請回答以下問題 ━━━
 
